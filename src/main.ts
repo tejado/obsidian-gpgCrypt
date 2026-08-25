@@ -1,4 +1,4 @@
-import { Notice, Platform, Plugin, DataWriteOptions, TFile, normalizePath, setIcon, App, TAbstractFile, TFolder } from "obsidian";
+import { Notice, Platform, Plugin, DataWriteOptions, TFile, normalizePath, setIcon, App, TFolder } from "obsidian";
 
 import { FileRecovery, Settings } from "./settings/Settings";
 import { SettingsTab } from "./settings/SettingsTab";
@@ -6,12 +6,21 @@ import { Backend } from "./backend/Backend";
 import { BackendNative } from "./backend/native/BackendNative";
 import { BackendWrapper } from "./backend/wrapper/BackendWrapper"
 import { BackendPassphraseCache } from "./backend/BackendPassphraseCache";
-import { _log, changeFileExtGpgToMd, changeFileExtMdToGpg, isGpgKey } from "./common/utils";
+import {
+	_log,
+	changeFileExtGpgToMd,
+	changeFileExtMdToGpg,
+	deletePathPrefixedEntries,
+	isEncryptableFile,
+	isGpgKey,
+	movePathPrefixedEntries,
+} from "./common/utils";
 import DialogModal from "./modals/DialogModal";
 import PassphraseModal from "./modals/PassphraseModal";
 import GenerateKeypairModal from "./modals/GenerateKeypairModal";
 import WelcomeModal from "./modals/WelcomeModal";
 import WrapperDecryptModal from "./modals/WrapperDecryptModal";
+import FileExplorerStatusCoordinator from "./common/FileExplorerStatusCoordinator";
 import { FolderInSettingValidator } from "./settings/validators/ValidateFolderIsInSettings";
 import { ValidationError } from "./settings/validators/IValidator";
 
@@ -29,9 +38,9 @@ export default class GpgPlugin extends Plugin {
 
 	public static APP: App;
 
-	// Save file state (encrypted or not) to check for any
-	// inconsistencies between this and the file on disk
-	private encryptedFileStatus = new Map<string, boolean>();
+	// Safety state intentionally remains encrypted after an external plaintext change until it is handled.
+	private encryptedFileSafetyStatus = new Map<string, boolean>();
+	private fileExplorerStatusCoordinator: FileExplorerStatusCoordinator;
 
 	private statusBarFileState: HTMLElement;
 
@@ -76,6 +85,25 @@ export default class GpgPlugin extends Plugin {
 		// load settings
 		await this.loadSettings();
 
+		// Capture original functions before layout-ready can invoke any read or refresh hook.
+		this.originalAdapterReadFunction = this.app.vault.adapter.read;
+		this.originalAdapterReadBinaryFunction = this.app.vault.adapter.readBinary;
+		this.originalAdapterWriteFunction = this.app.vault.adapter.write;
+		this.originalAdapterProcessFunction = this.app.vault.adapter.process;
+		this.originalVaultCachedReadFunction = this.app.vault.cachedRead;
+		//@ts-ignore
+		this.originalFileRecoveryOnFileChangeFunction = this.app.internalPlugins.plugins["file-recovery"].instance.onFileChanged;
+		//@ts-ignore
+		this.originalFileRecoveryForceAddFunction = this.app.internalPlugins.plugins["file-recovery"].instance.forceAdd;
+
+		this.fileExplorerStatusCoordinator = new FileExplorerStatusCoordinator(
+			this.app,
+			this.settings,
+			(path) => this.originalRead(path),
+			(content) => this.gpgNative.isEncrypted(content),
+			(path, isEncrypted) => this.updateEncryptedFileSafetyStatus(path, isEncrypted),
+		);
+
 		this.addSettingTab(new SettingsTab(this.app, this, this.settings));
 
 		// load the keys when the layout is ready
@@ -100,6 +128,7 @@ export default class GpgPlugin extends Plugin {
 
 			// load keys
 			await this.loadKeypair();
+			await this.refreshFileExplorer();
 
 			// Ask for passphrase during startup if set
 			if (this.settings.backend == Backend.NATIVE && this.settings.askPassphraseOnStartup && this.gpgNative.isPrivateKeyEncrypted() && !this.cache.hasPassphrase()) {
@@ -130,20 +159,30 @@ export default class GpgPlugin extends Plugin {
 		// file status (if file is encrypted) will be shown in the status bar
 		this.statusBarFileState = this.addStatusBarItem();
 		this.registerEvent(this.app.workspace.on("file-open", (file) => this.statusBarRefresh(file)));
-		this.registerEvent(this.app.vault.on("modify", (file) => this.statusBarRefresh(file as TFile)));
+		this.registerEvent(this.app.workspace.on("file-open", () => void this.refreshFileExplorer()));
+		this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.fileExplorerStatusCoordinator.reconcileDecryptedFileStatus()));
+		this.registerEvent(this.app.workspace.on("layout-change", () => {
+			this.fileExplorerStatusCoordinator.reconcileDecryptedFileStatus();
+			void this.refreshFileExplorer();
+		}));
+		this.registerEvent(this.app.vault.on("modify", (file) => {
+			this.statusBarRefresh(file as TFile);
+			void this.fileExplorerStatusCoordinator.refreshFileStatus(file as TFile);
+		}));
+		this.registerEvent(this.app.vault.on("create", () => void this.refreshFileExplorer()));
+		this.registerEvent(this.app.vault.on("delete", (file) => {
+			deletePathPrefixedEntries(this.encryptedFileSafetyStatus, file.path);
+			this.fileExplorerStatusCoordinator.onFileDeleted(file.path);
+		}));
+		this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+			movePathPrefixedEntries(this.encryptedFileSafetyStatus, oldPath, file.path);
 
-		// save the original Obsidiane functions to call them 
-		// and in case of plugin unload, we restore them
-		this.originalAdapterReadFunction = this.app.vault.adapter.read;
-		this.originalAdapterReadBinaryFunction = this.app.vault.adapter.readBinary;
-		this.originalAdapterWriteFunction = this.app.vault.adapter.write;
-		this.originalAdapterProcessFunction = this.app.vault.adapter.process;
-		this.originalVaultCachedReadFunction = this.app.vault.cachedRead;
-		//@ts-ignore
-		this.originalFileRecoveryOnFileChangeFunction = this.app.internalPlugins.plugins["file-recovery"].instance.onFileChanged;
-		//@ts-ignore
-		this.originalFileRecoveryForceAddFunction = this.app.internalPlugins.plugins["file-recovery"].instance.forceAdd;
-
+			const hasKnownCurrentStatus = this.fileExplorerStatusCoordinator.handleFileRenamed(oldPath, file.path);
+			this.fileExplorerStatusCoordinator.renderAfterFileExplorerUpdate();
+			if (file instanceof TFolder || !hasKnownCurrentStatus) {
+				void this.refreshFileExplorer();
+			}
+		}));
 
 		// set our new Obsidian functions for vault,DataAdapter & File-Recovery
 		// this is our transparent hook into the filesystem layer
@@ -216,11 +255,11 @@ export default class GpgPlugin extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on("file-menu", async (menu, file) => {
 				const tFile = (file as TFile);
-				if (tFile.extension !== "md" && tFile.extension !== "gpg") {
+				if (!(tFile instanceof TFile) || !isEncryptableFile(tFile)) {
 					return;
 				}
 
-				const isEncrypted = this.encryptedFileStatus.get(tFile.path);
+				const isEncrypted = this.encryptedFileSafetyStatus.get(tFile.path);
 				const isUnknownFile = (isEncrypted === undefined);
 
 				if (isEncrypted === false || isUnknownFile) {
@@ -254,11 +293,11 @@ export default class GpgPlugin extends Plugin {
 					return false;
 				}
 
-				if (activeFile.extension !== "md" && activeFile.extension !== "gpg") {
+				if (!isEncryptableFile(activeFile)) {
 					return false;
 				}
 
-				const isEncrypted = this.encryptedFileStatus.get(activeFile.path);
+				const isEncrypted = this.encryptedFileSafetyStatus.get(activeFile.path);
 
 				if (isEncrypted === true) {
 					return false;
@@ -281,12 +320,12 @@ export default class GpgPlugin extends Plugin {
 					return false;
 				}
 
-				if (activeFile.extension !== "md" && activeFile.extension !== "gpg") {
+				if (!isEncryptableFile(activeFile)) {
 					return false;
 				}
 
-				const isEncrypted = this.encryptedFileStatus.get(activeFile.path);
-				
+				const isEncrypted = this.encryptedFileSafetyStatus.get(activeFile.path);
+
 				if (isEncrypted === false) {
 					return false;
 				}
@@ -298,9 +337,12 @@ export default class GpgPlugin extends Plugin {
 				return true;
 			},
 		});
+
 	}
 
 	override async onunload(): Promise<void> {
+		this.fileExplorerStatusCoordinator.onUnload();
+
 		// We check here for any other hooks by third-party plugins
 		// as this could lead to dataloss when gpgCrypt is getting unloaded
 		//@ts-ignore
@@ -347,20 +389,12 @@ export default class GpgPlugin extends Plugin {
 		super.onunload();
 	}
 
-	// Gets executed when Obsidian reads a file
+	/** Reads text content and records a supported file's encryption status. */
 	private async hookedAdapterRead(normalizedPath: string): Promise<string> {
 		_log(`Hooked Adapter - read (${normalizedPath})`);
 
-		const content = await this.originalRead(normalizedPath)
-		const isEncrypted = await this.gpgNative.isEncrypted(content);
-
-
-		// in case the file status is already marked as encrypted, we don't set it to plaintext
-		// so we get a warning in case of the next write
-		if (!this.encryptedFileStatus.has(normalizedPath) || this.encryptedFileStatus.get(normalizedPath) !== true) {
-			this.encryptedFileStatus.set(normalizedPath, isEncrypted);
-		}
-
+		const content = await this.originalRead(normalizedPath);
+		const isEncrypted = await this.recordAdapterReadStatus(normalizedPath, content);
 		if (!isEncrypted) {
 			return content;
 		}
@@ -372,47 +406,16 @@ export default class GpgPlugin extends Plugin {
 		// cached for multiple calls for the same note and to throw an error on rejection
 		// and an internal promise, to show the Notice only once.
 
-		// If we already have a request in flight (with the same encrypted text), share it
-		if (this.decryptionCache.has(content)) {
-			return this.decryptionCache.get(content)!;
-		}
-
-		this.decryptionCache.set(content, new Promise(async (resolve, reject) => {
-			let errorOccurred = false;
-			try {
-				//await new Promise(res => setTimeout(res, 10000))
-				resolve(await this.decrypt(normalizedPath, content));
-			} catch (error) {
-				errorOccurred = true;
-				reject(error)
-			} finally {
-				// Reset for the next time we need an external decrypt.
-				// If cache option is set and no error occured, the entry is kept for faster note reopening
-				if (errorOccurred || !this.settings.backendWrapper.cache) {
-					// In some cases, the promise is executed too fast so it is getting cached for at least 500ms.
-					setTimeout(() => { _log(`Delete decryption cache for ${normalizedPath}`); this.decryptionCache.delete(content); }, 500);
-				}
-			}
-		}));
-
-		return this.decryptionCache.get(content)!;
+		return this.decryptWithCache(normalizedPath, content);
 	}
 
-	// Gets executed when Obsidian reads a binary file
-	// TODO: deduplicate cpde with hookedAdapterRead function
+	/** Reads binary content and decrypts supported files in compatibility mode. */
 	private async hookedAdapterReadBinary(normalizedPath: string): Promise<ArrayBuffer> {
 		_log(`Hooked Adapter - readBinary (${normalizedPath})`);
 
 		const contentArray = await this.originalReadBinary(normalizedPath);
 		const content = new TextDecoder().decode(new Uint8Array(contentArray));
-		const isEncrypted = await this.gpgNative.isEncrypted(content);
-
-		// in case the file status is already marked as encrypted, we don't set it to plaintext
-		// so we get a warning in case of the next write
-		if (!this.encryptedFileStatus.has(normalizedPath) || this.encryptedFileStatus.get(normalizedPath) !== true) {
-			this.encryptedFileStatus.set(normalizedPath, isEncrypted);
-		}
-
+		const isEncrypted = await this.recordAdapterReadStatus(normalizedPath, content);
 		if (!isEncrypted || !this.settings.compatibilityMode) {
 			return contentArray;
 		}
@@ -424,30 +427,45 @@ export default class GpgPlugin extends Plugin {
 		// cached for multiple calls for the same note and to throw an error on rejection
 		// and an internal promise, to show the Notice only once.
 
-		// If we already have a request in flight (with the same encrypted text), share it
-		if (this.decryptionCache.has(content)) {
-			return new TextEncoder().encode(await this.decryptionCache.get(content)!);
+		const decrypted = await this.decryptWithCache(normalizedPath, content);
+		return new TextEncoder().encode(decrypted).buffer;
+	}
+
+	/** Detects adapter content once and updates both safety and explorer status. */
+	private async recordAdapterReadStatus(normalizedPath: string, content: string): Promise<boolean> {
+		const isEncrypted = await this.gpgNative.isEncrypted(content);
+		this.fileExplorerStatusCoordinator.onFileRead(normalizedPath, isEncrypted);
+		this.updateEncryptedFileSafetyStatus(normalizedPath, isEncrypted);
+		return isEncrypted;
+	}
+
+	/** Shares decryption work for identical ciphertext and updates explorer availability. */
+	private async decryptWithCache(normalizedPath: string, content: string): Promise<string> {
+		let decryption = this.decryptionCache.get(content);
+		if (!decryption) {
+			let errorOccurred = false;
+			decryption = (async () => {
+				try {
+					return await this.decrypt(normalizedPath, content);
+				} catch (error) {
+					errorOccurred = true;
+					throw error;
+				} finally {
+					if (errorOccurred || !this.settings.backendWrapper.cache) {
+						setTimeout(() => {
+							_log(`Delete decryption cache for ${normalizedPath}`);
+							this.decryptionCache.delete(content);
+							this.fileExplorerStatusCoordinator.clearDecryptedFileStatusesForCache(content);
+						}, 500);
+					}
+				}
+			})();
+			this.decryptionCache.set(content, decryption);
 		}
 
-		this.decryptionCache.set(content, new Promise(async (resolve, reject) => {
-			let errorOccurred = false;
-			try {
-				//await new Promise(res => setTimeout(res, 10000))
-				resolve(await this.decrypt(normalizedPath, content));
-			} catch (error) {
-				errorOccurred = true;
-				reject(error)
-			} finally {
-				// Reset for the next time we need an external decrypt.
-				// If cache option is set and no error occured, the entry is kept for faster note reopening
-				if (errorOccurred || !this.settings.backendWrapper.cache) {
-					// In some cases, the promise is executed too fast so it is getting cached for at least 500ms.
-					setTimeout(() => { _log(`Delete decryption cache for ${normalizedPath}`); this.decryptionCache.delete(content); }, 500);
-				}
-			}
-		}));
-
-		return new TextEncoder().encode(await this.decryptionCache.get(content)!).buffer;
+		const plaintext = await decryption;
+		this.fileExplorerStatusCoordinator.markFileAsDecrypted(normalizedPath, content);
+		return plaintext;
 	}
 
 	// Gets executed when Obsidian writes a file
@@ -458,7 +476,8 @@ export default class GpgPlugin extends Plugin {
 			// skip encryption if its already encrypted
 			if (await this.gpgNative.isEncrypted(data) === true) {
 				_log('Hooked Adapter - write - skip encryption as it is already encrypted')
-				this.encryptedFileStatus.set(normalizedPath, true);
+				this.encryptedFileSafetyStatus.set(normalizedPath, true);
+				this.fileExplorerStatusCoordinator.onEncryptedFileWrite(normalizedPath);
 				return await this.originalWrite(normalizedPath, data, options)
 			}
 
@@ -478,7 +497,7 @@ export default class GpgPlugin extends Plugin {
 			try {
 				if (content != null && isEncrypted) {
 					[normalizedPath, data] = await this.renameAndEncrypt(normalizedPath, data);
-				} else if (this.encryptedFileStatus.has(normalizedPath) && this.encryptedFileStatus.get(normalizedPath) === true) {
+				} else if (this.encryptedFileSafetyStatus.has(normalizedPath) && this.encryptedFileSafetyStatus.get(normalizedPath) === true) {
 					const confirmChange = await new DialogModal(this.app).openAndAwait(
 						`WARNING: The file "${normalizedPath}" appears to have been modified outside of Obsidian and is no longer encrypted.`,
 						"Would you like to re-encrypt the file? If you choose 'No', the content will remain in plaintext (unencrypted)."
@@ -487,7 +506,8 @@ export default class GpgPlugin extends Plugin {
 					if (confirmChange) {
 						[normalizedPath, data] = await this.renameAndEncrypt(normalizedPath, data);
 					} else {
-						this.encryptedFileStatus.set(normalizedPath, false);
+						this.encryptedFileSafetyStatus.set(normalizedPath, false);
+						this.fileExplorerStatusCoordinator.markFileAsPermanentlyDecrypted(normalizedPath);
 						new Notice(`File "${normalizedPath}" will be saved in plaintext (unencrypted).`, NOTICE_DURATION_MS)
 					}
 				} else if (this.settings.encryptAll === true || this.settings.foldersToEncrypt.length > 0) {
@@ -516,12 +536,12 @@ export default class GpgPlugin extends Plugin {
 
 		// if the file was not read before by Obsidian
 		// we have to get the content (unfortunately) to know if its encrypted or not.
-		if (!this.encryptedFileStatus.has(normalizedPath)) {
+		if (!this.encryptedFileSafetyStatus.has(normalizedPath)) {
 			content = await this.getFileContent(normalizedPath);
 		}
 
 		// if its encrypted, we change the callback to return the encrypted result
-		if (this.encryptedFileStatus.get(normalizedPath) === true) {
+		if (this.encryptedFileSafetyStatus.get(normalizedPath) === true) {
 			if (content === null) {
 				content = await this.getFileContent(normalizedPath) || "";
 			}
@@ -563,23 +583,23 @@ export default class GpgPlugin extends Plugin {
 			return await this.originalFileRecoveryOnFileChange(file);
 		}
 
-		let encryptedFileStatus = this.encryptedFileStatus.get(file.path);
+		let encryptedFileSafetyStatus = this.encryptedFileSafetyStatus.get(file.path);
 
 		// if the file was not read before by Obsidian (e.g. in case the file was changed externally)
 		// we have to get the content (unfortunately) to know if its encrypted or not.
-		// isEncrypted should not be necessary as encryptedFileStatus gets updated by vault.read
+		// isEncrypted should not be necessary as the safety status gets updated by vault.read
 		// but Let's double check here to be sure.
-		if (encryptedFileStatus === undefined) {
+		if (encryptedFileSafetyStatus === undefined) {
 			const content = await this.app.vault.read(file);
-			encryptedFileStatus = this.encryptedFileStatus.get(file.path) === true ||
-				(encryptedFileStatus === undefined && await this.gpgNative.isEncrypted(content));
+			encryptedFileSafetyStatus = this.encryptedFileSafetyStatus.get(file.path) === true ||
+				(encryptedFileSafetyStatus === undefined && await this.gpgNative.isEncrypted(content));
 		}
 
-		if (encryptedFileStatus === true && this.settings.fileRecovery == FileRecovery.SKIP) {
+		if (encryptedFileSafetyStatus === true && this.settings.fileRecovery == FileRecovery.SKIP) {
 			_log("File is encrypted - skip");
 			return null;
 		}
-		if (encryptedFileStatus === true && this.settings.fileRecovery == FileRecovery.ENCRYPTED) {
+		if (encryptedFileSafetyStatus === true && this.settings.fileRecovery == FileRecovery.ENCRYPTED) {
 			_log("Mark file for encryption for the hooked cachedRead function");
 			//@ts-ignore
 			file._gpgCryptEncryptCache = Date.now();
@@ -653,7 +673,8 @@ export default class GpgPlugin extends Plugin {
 		}
 
 		data = await this.encrypt(data);
-		this.encryptedFileStatus.set(normalizedPath, true);
+		this.encryptedFileSafetyStatus.set(normalizedPath, true);
+		this.fileExplorerStatusCoordinator.markFileAsEncryptedAndDecrypted(normalizedPath);
 
 		return [normalizedPath, data];
 	}
@@ -811,12 +832,12 @@ export default class GpgPlugin extends Plugin {
 		try {
 
 			// this should at the end call our hookedAdapterRead
-			// and will set encryptedFileStatus
+			// and will set the encrypted safety status
 			const content = await this.app.vault.read(file);
 
-			if (!this.encryptedFileStatus.has(file.path)) {
+			if (!this.encryptedFileSafetyStatus.has(file.path)) {
 				throw Error("Unknown note state: gpgCrypt read function was not executed!");
-			} else if (this.encryptedFileStatus.get(file.path) === true) {
+			} else if (this.encryptedFileSafetyStatus.get(file.path) === true) {
 				throw Error("Note is already encrypted!");
 			}
 
@@ -835,7 +856,8 @@ export default class GpgPlugin extends Plugin {
 			const contentEncrypted = await this.encrypt(content);
 			await this.originalWrite(file.path, contentEncrypted);
 
-			this.encryptedFileStatus.set(file.path, true);
+			this.encryptedFileSafetyStatus.set(file.path, true);
+			this.fileExplorerStatusCoordinator.markFileAsEncryptedAndDecrypted(file.path);
 
 			this.statusBarRefresh(file);
 		} catch (error) {
@@ -848,12 +870,12 @@ export default class GpgPlugin extends Plugin {
 	async persistentFileDecrypt(file: TFile) {
 		try {
 			// this should at the end call our hookedAdapterRead
-			// and will set encryptedFileStatus
+			// and will set the encrypted safety status
 			const content = await this.app.vault.read(file);
 
-			if (!this.encryptedFileStatus.has(file.path)) {
+			if (!this.encryptedFileSafetyStatus.has(file.path)) {
 				throw Error("Unknown note state: gpgCrypt read function was not executed!");
-			} else if (this.encryptedFileStatus.get(file.path) === false) {
+			} else if (this.encryptedFileSafetyStatus.get(file.path) === false) {
 				throw Error("Note is not encrypted!");
 			}
 
@@ -871,13 +893,26 @@ export default class GpgPlugin extends Plugin {
 
 			await this.originalWrite(file.path, content);
 
-			this.encryptedFileStatus.set(file.path, false);
+			this.encryptedFileSafetyStatus.set(file.path, false);
+			this.fileExplorerStatusCoordinator.markFileAsPermanentlyDecrypted(file.path);
 
 			this.statusBarRefresh(file);
 		} catch (error) {
 			_log(error);
 			new Notice(error, NOTICE_DURATION_MS);
 		}
+	}
+
+	/** Updates the safety status while preserving warnings for external plaintext changes. */
+	private updateEncryptedFileSafetyStatus(path: string, isEncrypted: boolean): void {
+		if (!this.encryptedFileSafetyStatus.has(path) || this.encryptedFileSafetyStatus.get(path) !== true) {
+			this.encryptedFileSafetyStatus.set(path, isEncrypted);
+		}
+	}
+
+	/** Refreshes file-explorer indicators through the tree-icon utility. */
+	async refreshFileExplorer(): Promise<void> {
+		await this.fileExplorerStatusCoordinator.refreshFileExplorer();
 	}
 
 	// Indicate the file state in the status bar
@@ -888,7 +923,7 @@ export default class GpgPlugin extends Plugin {
 		}
 
 		if (file instanceof TFile) {
-			if (this.encryptedFileStatus.get(file.path)) {
+			if (this.encryptedFileSafetyStatus.get(file.path)) {
 				this.statusBarFileState.ariaLabel = "Encrypted with key pair";
 				this.statusBarFileState.setAttr("data-tooltip-position", "top");
 				setIcon(this.statusBarFileState, "lock");
@@ -984,6 +1019,8 @@ export default class GpgPlugin extends Plugin {
 			fileRecovery: FileRecovery.ENCRYPTED,
 
 			compatibilityMode: false,
+			showEncryptionStatus: false,
+			showPartialEncryptionStatus: false,
 
 			backend: Backend.NATIVE,
 

@@ -285,6 +285,8 @@ describe("loadSettings (main.ts:976-1024)", () => {
 		expect(h.settings()).toEqual({
 			firstLoad: true,
 			encryptAll: false,
+			showEncryptionStatus: false,
+			showPartialEncryptionStatus: false,
 			renameToGpg: false,
 			foldersToEncrypt: [],
 			fileRecovery: "encrypted",

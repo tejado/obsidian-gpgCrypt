@@ -145,8 +145,7 @@ describe("hookedAdapterReadBinary (main.ts:403-451)", () => {
 		expect(decode(result)).toBe(PLAINTEXT);
 	});
 
-	// F11: the cache-hit branch (main.ts:429) returns a Uint8Array, the miss branch (:450) an ArrayBuffer.
-	test.fails("[F11] readBinary returns an ArrayBuffer on cache hit too", async () => {
+	test("readBinary returns an ArrayBuffer on cache hit too", async () => {
 		h = await harnessWithRawReadBinary({ compatibilityMode: true });
 		const file = h.app.vault.getFileByPath("Encrypted.md")!;
 
