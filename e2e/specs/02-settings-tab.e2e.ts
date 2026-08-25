@@ -25,6 +25,8 @@ describe("02 settings tab", function () {
 		const names = await settingNames();
 		const expected = [
 			"Encrypt all notes",
+			"Show encryption status in file explorer",
+			"Show partial encryption in parent folders",
 			"Encrypt Folders",
 			"Use .gpg file extension",
 			"File recovery format for encrypted notes",

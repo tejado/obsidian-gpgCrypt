@@ -15,6 +15,8 @@ It integrates OpenPGP.js or your local GnuPG installation. For those seeking mor
 - Configurable duration of remembering your password
 - Configure how encrypted notes should be handled by the file recovery core plugin.
 - Option to encrypt all notes
+- Optional lock/unlock indicators in the file explorer for encrypted and decrypted notes
+- Optional folder-lock indicators for parent folders with partial encryption
 - Enable/disable compression
 - Tested with Obsidian Sync
 - Status bar integration
@@ -52,6 +54,12 @@ To use existing key pair, open gpgCrypt plugin settings and select an encryption
 
 Encryption must be performed individually for each note. Navigate to the note's context menu and choose `Encrypt with key pair`.  
 To ensure all your notes are encrypted, turn on the `Encrypt all notes` feature in the settings of the gpgCrypt plugin. Each note will be encrypted upon its next modification.
+
+When selectively encrypting notes, enable `Show encryption status in file explorer` to display a lock for encrypted notes 
+and an open lock while encrypted notes are currently decrypted for Obsidian. Plaintext notes have no symbol. 
+Configured encryption folders show their complete state; optionally, `Show partial encryption in parent folders` marks parent 
+folders containing encrypted notes with a folder lock. The vault root itself remains unmarked. This option is disabled while 
+`Encrypt all notes` is enabled.
 
 ## FAQ 
 

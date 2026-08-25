@@ -37,6 +37,8 @@ export class SettingsTab extends PluginSettingTab {
 	private recipientSetting: Setting;
 	private cacheSetting: Setting;
 	private showDecryptModalSetting: Setting;
+	private encryptionStatusSetting: Setting;
+	private partialEncryptionStatusSetting: Setting;
 
 	readonly SETTING_RECIPIENT_NAME = "Key ID / Recipient";
 	readonly SETTING_RECIPIENT_DESC = "Select your GPG key which should be used for encryption.";
@@ -63,7 +65,39 @@ export class SettingsTab extends PluginSettingTab {
 					.setValue(this.settings.encryptAll)
 					.onChange(async (value) => {
 						this.settings.encryptAll = value;
+						this.encryptionStatusSetting.setDisabled(value);
+						this.partialEncryptionStatusSetting.setDisabled(value || !this.settings.showEncryptionStatus);
 						await this.plugin.saveSettings();
+						await this.plugin.refreshFileExplorer();
+					});
+			});
+
+		this.encryptionStatusSetting = new Setting(this.containerEl)
+			.setName("Show encryption status in file explorer")
+			.setDesc("Show a lock for encrypted notes and an open lock while encrypted notes are currently decrypted for Obsidian. Plaintext notes have no symbol. This setting is disabled when 'Encrypt all notes' is enabled.")
+			.addToggle(toggle => {
+				toggle.setTooltip("Show a lock for encrypted notes and an open lock while encrypted notes are currently decrypted.")
+					.setValue(this.settings.showEncryptionStatus)
+					.setDisabled(this.settings.encryptAll)
+					.onChange(async (value) => {
+						this.settings.showEncryptionStatus = value;
+						this.partialEncryptionStatusSetting.setDisabled(this.settings.encryptAll || !value);
+						await this.plugin.saveSettings();
+						await this.plugin.refreshFileExplorer();
+					});
+			});
+
+		this.partialEncryptionStatusSetting = new Setting(this.containerEl)
+			.setName("Show partial encryption in parent folders")
+			.setDesc("Mark parent folders with a folder lock when they contain encrypted notes, including folders with mixed or exclusively encrypted contents. This setting requires the file explorer encryption status option.")
+			.addToggle(toggle => {
+				toggle.setTooltip("Mark parent folders that contain both encrypted and decrypted notes.")
+					.setValue(this.settings.showPartialEncryptionStatus)
+					.setDisabled(this.settings.encryptAll || !this.settings.showEncryptionStatus)
+					.onChange(async (value) => {
+						this.settings.showPartialEncryptionStatus = value;
+						await this.plugin.saveSettings();
+						await this.plugin.refreshFileExplorer();
 					});
 			});
 
@@ -94,6 +128,7 @@ export class SettingsTab extends PluginSettingTab {
 						this.settings.foldersToEncrypt[idx] = value;
 						text.clearError();
 						await this.plugin.saveSettings();
+						await this.plugin.refreshFileExplorer();
 					} catch (e) {
 						if (e instanceof ValidationError) {
 							_log(e.message);
@@ -107,6 +142,7 @@ export class SettingsTab extends PluginSettingTab {
 					...this.settings?.foldersToEncrypt?.slice(idx + 1)
 				]
 				await this.plugin.saveSettings();
+				await this.plugin.refreshFileExplorer();
 			});
 		};
 

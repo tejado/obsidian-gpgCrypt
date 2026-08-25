@@ -16,6 +16,8 @@ describe("SettingsTab layout", () => {
 		const m = mountSettingsTab();
 		expect(m.names()).toEqual([
 			"Encrypt all notes",
+			"Show encryption status in file explorer",
+			"Show partial encryption in parent folders",
 			"Encrypt Folders",
 			"Use .gpg file extension",
 			"File recovery format for encrypted notes",
@@ -72,6 +74,8 @@ describe("SettingsTab layout", () => {
 			settings: { encryptAll: true, renameToGpg: false, compatibilityMode: true, fileRecovery: "skip", passphraseTimeout: 42 },
 		});
 		expect(m.toggle("Encrypt all notes").classList.contains("is-enabled")).toBe(true);
+		expect(m.toggle("Show encryption status in file explorer").classList.contains("is-disabled")).toBe(true);
+		expect(m.toggle("Show partial encryption in parent folders").classList.contains("is-disabled")).toBe(true);
 		expect(m.toggle("Use .gpg file extension").classList.contains("is-enabled")).toBe(false);
 		expect(m.toggle("Compatibility mode").classList.contains("is-enabled")).toBe(true);
 		expect(m.select("File recovery format for encrypted notes").value).toBe("skip");
@@ -84,6 +88,7 @@ describe("SettingsTab layout", () => {
 describe("SettingsTab toggles persist", () => {
 	test.each([
 		["Encrypt all notes", "encryptAll"],
+		["Show encryption status in file explorer", "showEncryptionStatus"],
 		["Use .gpg file extension", "renameToGpg"],
 		["Compatibility mode", "compatibilityMode"],
 		["Ask passphrase on startup", "askPassphraseOnStartup"],
@@ -99,6 +104,29 @@ describe("SettingsTab toggles persist", () => {
 		m.toggle(name).click();
 		expect(m.settings[key]).toBe(false);
 		expect(m.plugin.saveSettings).toHaveBeenCalledTimes(2);
+	});
+
+	test("partial encryption status persists when the file explorer status option is enabled", async () => {
+		const m = mountSettingsTab({ settings: { showEncryptionStatus: true } });
+
+		expect(m.toggle("Show partial encryption in parent folders").classList.contains("is-disabled")).toBe(false);
+		m.toggle("Show partial encryption in parent folders").click();
+
+		expect(m.settings.showPartialEncryptionStatus).toBe(true);
+		expect(m.plugin.saveSettings).toHaveBeenCalledTimes(1);
+		await flush();
+		expect(m.plugin.refreshFileExplorer).toHaveBeenCalledTimes(1);
+	});
+
+	test("enabling 'Encrypt all notes' disables the file explorer status option", async () => {
+		const m = mountSettingsTab();
+
+		m.toggle("Encrypt all notes").click();
+
+		expect(m.toggle("Show encryption status in file explorer").classList.contains("is-disabled")).toBe(true);
+		expect(m.toggle("Show partial encryption in parent folders").classList.contains("is-disabled")).toBe(true);
+		await flush();
+		expect(m.plugin.refreshFileExplorer).toHaveBeenCalled();
 	});
 });
 
@@ -383,15 +411,17 @@ describe("SettingsTab encrypt folders", () => {
 		expect(m.plugin.saveSettings).not.toHaveBeenCalled();
 	});
 
-	test("typing an existing folder saves it; a missing folder shows the validation error", () => {
+	test("typing an existing folder saves it; a missing folder shows the validation error", async () => {
 		const m = mountSettingsTab({ folders: ["secret"] });
 		const fl = folderList(m);
 		m.button("Encrypt Folders", "Add Folder").click();
 		const input = fl.inputs()[0];
 
 		typeInto(input, "secret");
+		await flush();
 		expect(m.settings.foldersToEncrypt).toEqual(["secret"]);
 		expect(m.plugin.saveSettings).toHaveBeenCalledTimes(1);
+		expect(m.plugin.refreshFileExplorer).toHaveBeenCalledTimes(1);
 		expect(input.classList.contains("error")).toBe(false);
 		expect(fl.errors()).toEqual([""]);
 
@@ -402,20 +432,24 @@ describe("SettingsTab encrypt folders", () => {
 		expect(m.plugin.saveSettings).toHaveBeenCalledTimes(1);
 
 		typeInto(input, "secret");
+		await flush();
 		expect(fl.errors()).toEqual([""]);
 		expect(input.classList.contains("error")).toBe(false);
 		expect(m.plugin.saveSettings).toHaveBeenCalledTimes(2);
+		expect(m.plugin.refreshFileExplorer).toHaveBeenCalledTimes(2);
 	});
 
-	test("'Remove' deletes the entry, the input and the button and saves", () => {
+	test("'Remove' deletes the entry, the input and the button and saves", async () => {
 		const m = mountSettingsTab({ settings: { foldersToEncrypt: ["secret"] } });
 		const fl = folderList(m);
 		expect(fl.inputs()).toHaveLength(1);
 
 		fl.removeButtons()[0].click();
+		await flush();
 
 		expect(m.settings.foldersToEncrypt).toEqual([]);
 		expect(m.plugin.saveSettings).toHaveBeenCalledTimes(1);
+		expect(m.plugin.refreshFileExplorer).toHaveBeenCalledTimes(1);
 		expect(fl.inputs()).toHaveLength(0);
 		expect(fl.removeButtons()).toHaveLength(0);
 	});

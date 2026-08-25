@@ -12,6 +12,8 @@ function makeSettings(overrides: Partial<Settings> = {}): Settings {
 	return {
 		firstLoad: false,
 		encryptAll: false,
+		showEncryptionStatus: false,
+		showPartialEncryptionStatus: false,
 		foldersToEncrypt: [],
 		renameToGpg: false,
 		fileRecovery: "encrypted",

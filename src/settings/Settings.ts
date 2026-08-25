@@ -16,6 +16,8 @@ export const FileRecoveryDescription: { [key in FileRecovery]: string } = {
 export interface Settings {
 	firstLoad: boolean,
 	encryptAll: boolean,
+	showEncryptionStatus: boolean,
+	showPartialEncryptionStatus: boolean,
 	foldersToEncrypt: string[];
 	renameToGpg: boolean,
 	fileRecovery: string,

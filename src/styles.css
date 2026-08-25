@@ -54,3 +54,20 @@
 	opacity: .8;
 	border-color: var(--text-error) !important;
 }
+
+.gpg-crypt-encryption-status {
+	display: inline-flex;
+	align-items: center;
+	align-self: center;
+	vertical-align: middle;
+	line-height: 1;
+	margin-inline-start: 4px;
+	color: var(--text-muted);
+	pointer-events: none;
+}
+
+.gpg-crypt-encryption-status svg {
+	display: block;
+	width: var(--icon-xs);
+	height: var(--icon-xs);
+}

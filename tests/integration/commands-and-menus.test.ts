@@ -366,13 +366,13 @@ describe("encryptedFileStatus lifecycle", () => {
 		}
 	});
 
-	test("after renaming an encrypted note the new path has no status yet (both menu items) — F13 symptom (#52)", async () => {
+	test("after renaming an encrypted note the new path retains its encrypted status", async () => {
 		h = await createPluginHarness({ files: { "A.md": CIPHERTEXT_NOPASS } });
 		const a = h.app.vault.getFileByPath("A.md")!;
 		await h.app.vault.read(a);
 		expect(fileMenu(a).titles__()).toEqual(["Decrypt permanently"]);
 
 		await h.app.fileManager.renameFile(a, "B.md");
-		expect(fileMenu(a).titles__()).toEqual(["Encrypt with key pair", "Decrypt permanently"]);
+		expect(fileMenu(a).titles__()).toEqual(["Decrypt permanently"]);
 	});
 });

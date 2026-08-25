@@ -19,6 +19,8 @@ export function defaultSettings(): Settings {
 	return {
 		firstLoad: true,
 		encryptAll: false,
+		showEncryptionStatus: false,
+		showPartialEncryptionStatus: false,
 		renameToGpg: false,
 		foldersToEncrypt: [],
 		fileRecovery: FileRecovery.ENCRYPTED,
@@ -46,6 +48,7 @@ export interface FakePlugin {
 	saveSettings: ReturnType<typeof vi.fn>;
 	loadKeypair: ReturnType<typeof vi.fn>;
 	generateKeypair: ReturnType<typeof vi.fn>;
+	refreshFileExplorer: ReturnType<typeof vi.fn>;
 	cache: { setTimeout: ReturnType<typeof vi.fn> };
 	gpgWrapper: {
 		isGPG: ReturnType<typeof vi.fn>;
@@ -59,6 +62,7 @@ export function makeFakePlugin(): FakePlugin {
 		saveSettings: vi.fn(async () => undefined),
 		loadKeypair: vi.fn(async () => undefined),
 		generateKeypair: vi.fn(async () => true),
+		refreshFileExplorer: vi.fn(async () => undefined),
 		cache: { setTimeout: vi.fn() },
 		gpgWrapper: {
 			isGPG: vi.fn(async () => CliPathStatus.FOUND),
